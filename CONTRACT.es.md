@@ -79,7 +79,7 @@ Envía un cuerpo JSON con `Content-Type: application/json`.
 | Campo | Notas |
 |---|---|
 | `model` | Ver [Qué agente responde](#qué-agente-responde). |
-| `messages` | **obligatorio**, lista. Solo se lee el *último* mensaje con `role: "user"` y texto no vacío. |
+| `messages` | **obligatorio**, lista. Para un agente gobernado solo se lee el *último* mensaje con `role: "user"` y texto no vacío; un [agente en pass-through](#modo-pass-through) reenvía todas las partes de texto `system` / `user` / `assistant`. En los dos casos hace falta un último mensaje del usuario con texto. |
 | `user` | **La clave de la conversación.** El mismo valor continúa el hilo de esa persona; ver [Hilos](#hilos). |
 | `session_id` | Extensión de Magnus. Debe ser un **UUID** o da `400`. También se acepta como el header `X-Magnus-Session-Id`. No elige un hilo; ver [Hilos](#hilos). |
 | `stream` | `true` → `text/event-stream` |
@@ -125,6 +125,34 @@ reiniciar un hilo**: el servidor continúa el hilo vivo de esa identidad y aun
 así informa `session_source: "explicit"`. Solo tiene efecto cuando esa
 identidad todavía no tiene un hilo con el agente.
 
+### Modo pass-through
+
+Un agente cuyo `engine_mode` es `monitor` (lo fija la organización en el
+agente; motor 0.2.8) **no** corre el pipeline. El servidor reenvía los mensajes
+de quien llama —system prompt e historial incluidos, tal como vinieron— al
+proveedor que la organización permite, después de sus políticas de entrada,
+registra la llamada en las mismas tablas que un turno gobernado y responde con
+la misma forma. Sin reglas, sin compuerta de confirmación, sin herramientas,
+sin memoria del lado del servidor: observar y acotar. Responden el proveedor y
+el modelo configurados en el agente; `model` en la petición sigue siendo una
+etiqueta (ver [Qué agente responde](#qué-agente-responde)).
+
+| | Agente gobernado | Agente en pass-through |
+|---|---|---|
+| `messages` | solo se lee el último mensaje `user` | se reenvían todas las partes de texto `system` / `user` / `assistant` |
+| `temperature`, `max_tokens` | se ignoran | se respetan, acotados: `max_tokens` ≤ 4096 (1024 por defecto), `temperature` entre 0 y 2 |
+| `tools`, `response_format`, `n` ≠ 1 | `400` / `unsupported_parameter` | igual |
+| Límite de peticiones | 120 por hora por key | 3000 por hora por key, con cupo propio |
+| Una política rechazó la entrada | el texto de guardrail del agente | `200`, `finish_reason: "content_filter"`, `content` vacío, los aciertos en `magnus.policy`, `usage` en cero, `usage_source: "none"` |
+| Ningún proveedor respondió | el respaldo del agente | `502` / `type: "server_error"` / `code: "provider_error"`; la llamada queda registrada igual |
+| `magnus` | como en [Respuesta completa](#respuesta-completa) | lo mismo, más `engine_mode: "monitor"` y `policy` |
+
+`user` conserva su sentido —un hilo por (key, `user`, agente) para el registro y
+el panel—, pero el servidor no suma memoria propia a una llamada en
+pass-through: el historial es de quien llama. Un servidor anterior a este modo
+no manda `magnus.engine_mode`; un valor ausente se lee como gobernado. Está en
+todos los planes, también en el Free.
+
 ### Rechazados con `400` / `code: "unsupported_parameter"`
 
 `tools`, `tool_choice`, `functions`, `function_call`, `response_format` cuando
@@ -140,7 +168,8 @@ y se rechazan; quítalos.
 ### Ignorados en silencio
 
 `temperature`, `max_tokens`, `top_p`, `stop`, `seed`, `presence_penalty`: los
-maneja el pipeline. Enviarlos no es un error.
+maneja el pipeline. Enviarlos no es un error. Un [agente en
+pass-through](#modo-pass-through) respeta `temperature` y `max_tokens` (acotados).
 
 ### Header `Idempotency-Key`
 
@@ -178,8 +207,10 @@ turno lógico y nunca reutilices uno entre usuarios finales.
     "session_source": "explicit" | "derived" | "new",
     "trace_id": "..." | null,
     "turn_id": "..." | null,
-    "usage_source": "measured" | "estimated",
-    "handoff": true | false
+    "usage_source": "measured" | "estimated" | "none",
+    "handoff": true | false,
+    "engine_mode": "monitor",                       // solo agentes en pass-through
+    "policy": {"blocked": false, "hits": []}        // solo agentes en pass-through
   }
 }
 ```
@@ -202,6 +233,13 @@ corre: el mensaje es un aviso fijo, `usage_source` es `"estimated"` y
 `handoff` ausente se lee como `false`. Las respuestas que escribe la persona se
 piden con [`GET /v1/conversations/updates`](#get-v1conversationsupdates).
 
+`engine_mode` y `policy` aparecen solo en un turno en
+[pass-through](#modo-pass-through). `policy.blocked` dice que una política
+rechazó la entrada antes del modelo —entonces `finish_reason` es
+`"content_filter"`, `content` está vacío y `usage_source` es `"none"`—,
+`policy.hits` lista qué disparó (`policy_id`, `category`, `severity`, `reason`)
+y `policy.message` trae el texto del rechazo cuando lo hay.
+
 ### Límites que responden `200`
 
 Algunos límites no responden `429`. El turno devuelve `200` con una frase como
@@ -221,7 +259,8 @@ mensaje del asistente, `usage_source: "estimated"` y `trace_id: null`:
 
 1. un fragmento de apertura, `delta: {"role": "assistant"}`
 2. cero o más fragmentos `delta: {"content": "..."}`
-3. un fragmento de cierre, `finish_reason: "stop"`
+3. un fragmento de cierre, `finish_reason: "stop"` (`"content_filter"` en un
+   turno en pass-through cuya entrada rechazó una política)
 4. opcionalmente, si se pidió `include_usage`, un fragmento con `choices: []` y
    `usage`
 5. `[DONE]`
@@ -311,6 +350,7 @@ OpenAI. Mismas credenciales que el chat.
 | 404 | `invalid_request_error` | `model_not_found` |
 | 409 | `invalid_request_error` | `request_in_progress` |
 | 429 | `rate_limit_error` | `rate_limit_exceeded` |
+| 502 | `server_error` | `provider_error`: un turno en pass-through cuyo proveedor nunca respondió |
 | 5xx | `server_error` | `internal`, `server_error`, un código de error del pipeline, o `null` |
 
 ## Límite de peticiones
@@ -320,7 +360,9 @@ una hora**, contada desde la primera petición: por System API Key, y por usuari
 para JWTs y User API Keys. Las repeticiones idempotentes cuentan.
 
 `GET /v1/conversations/updates` tiene un cupo propio: **7200 peticiones por
-ventana** por key, así consultar nunca le come turnos al chat.
+ventana** por key, así consultar nunca le come turnos al chat. Una key cuyo
+agente está en [modo pass-through](#modo-pass-through) también: **3000
+peticiones por ventana**.
 
 Las respuestas que pasaron la autenticación llevan `X-RateLimit-Remaining` y
 `X-RateLimit-Reset` (una fecha ISO-8601). Un `429` lleva además `Retry-After` en

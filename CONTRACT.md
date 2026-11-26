@@ -76,7 +76,7 @@ Send a JSON body with `Content-Type: application/json`.
 | Field | Notes |
 |---|---|
 | `model` | See [Which agent answers](#which-agent-answers). |
-| `messages` | **required**, list. Only the *last* message with `role: "user"` and non-empty text is read. |
+| `messages` | **required**, list. For a governed agent only the *last* message with `role: "user"` and non-empty text is read; a [pass-through agent](#pass-through-mode) forwards every `system` / `user` / `assistant` text part. A last user message with text is required either way. |
 | `user` | **The conversation key.** The same value continues that person's thread; see [Threads](#threads). |
 | `session_id` | Magnus extension. Must be a **UUID** or `400`. Also accepted as the `X-Magnus-Session-Id` header. It does not select a thread; see [Threads](#threads). |
 | `stream` | `true` → `text/event-stream` |
@@ -121,6 +121,33 @@ thread**: the server continues the identity's live thread and still reports
 `session_source: "explicit"`. It only takes effect when that identity has no
 thread with the agent yet.
 
+### Pass-through mode
+
+An agent whose `engine_mode` is `monitor` (set by the organization on the
+agent; engine 0.2.8) does **not** run the pipeline. The server forwards the
+caller's messages — system prompt and history included, as sent — to the
+provider the organization may use, after its input policies, records the call
+under the same tables as a governed turn, and answers in the same shape. No
+rules, no confirmation gate, no tools, no server-side memory: observe and bound.
+The agent's configured provider and model answer; `model` in the request is
+still a label (see [Which agent answers](#which-agent-answers)).
+
+| | Governed agent | Pass-through agent |
+|---|---|---|
+| `messages` | only the last `user` message is read | every `system` / `user` / `assistant` text part is forwarded |
+| `temperature`, `max_tokens` | ignored | honoured, bounded: `max_tokens` ≤ 4096 (default 1024), `temperature` clamped to 0–2 |
+| `tools`, `response_format`, `n` ≠ 1 | `400` / `unsupported_parameter` | the same |
+| Rate limit | 120 / hour per key | 3000 / hour per key, its own bucket |
+| A policy refused the input | the agent's guardrail text | `200`, `finish_reason: "content_filter"`, empty `content`, the hits in `magnus.policy`, `usage` zeros, `usage_source: "none"` |
+| No provider answered | the agent's fallback | `502` / `type: "server_error"` / `code: "provider_error"`; the call is recorded all the same |
+| `magnus` | as in [Buffered response](#buffered-response) | the same, plus `engine_mode: "monitor"` and `policy` |
+
+`user` keeps its meaning — one thread per (key, `user`, agent) for the record and
+the dashboard — but the server adds no memory of its own to a pass-through call:
+the history is the caller's. A server older than this mode omits
+`magnus.engine_mode`; read a missing value as governed. It is available on every
+plan, Free included.
+
 ### Refused with `400` / `code: "unsupported_parameter"`
 
 `tools`, `tool_choice`, `functions`, `function_call`, `response_format` when
@@ -136,7 +163,8 @@ refused; strip them.
 ### Silently ignored
 
 `temperature`, `max_tokens`, `top_p`, `stop`, `seed`, `presence_penalty` — the
-pipeline owns them. Sending them is not an error.
+pipeline owns them. Sending them is not an error. A [pass-through
+agent](#pass-through-mode) honours `temperature` and `max_tokens` (bounded).
 
 ### `Idempotency-Key` header
 
@@ -172,8 +200,10 @@ logical turn and never reuse one across end users.
     "session_source": "explicit" | "derived" | "new",
     "trace_id": "..." | null,
     "turn_id": "..." | null,
-    "usage_source": "measured" | "estimated",
-    "handoff": true | false
+    "usage_source": "measured" | "estimated" | "none",
+    "handoff": true | false,
+    "engine_mode": "monitor",                       // pass-through agents only
+    "policy": {"blocked": false, "hits": []}        // pass-through agents only
   }
 }
 ```
@@ -196,6 +226,12 @@ server older than this field omits it; read a missing `handoff` as `false`.
 The replies the person writes are fetched with
 [`GET /v1/conversations/updates`](#get-v1conversationsupdates).
 
+`engine_mode` and `policy` appear only on a [pass-through](#pass-through-mode)
+turn. `policy.blocked` says a policy refused the input before the model — then
+`finish_reason` is `"content_filter"`, `content` is empty and `usage_source` is
+`"none"` — `policy.hits` lists what fired (`policy_id`, `category`, `severity`,
+`reason`), and `policy.message` carries the refusal text when there is one.
+
 ### Limits that answer `200`
 
 Some limits do not answer `429`. The turn returns `200` with a sentence as the
@@ -214,7 +250,8 @@ assistant message, `usage_source: "estimated"` and `trace_id: null`:
 
 1. an opening chunk, `delta: {"role": "assistant"}`
 2. zero or more `delta: {"content": "..."}` chunks
-3. a closing chunk, `finish_reason: "stop"`
+3. a closing chunk, `finish_reason: "stop"` (`"content_filter"` on a
+   pass-through turn whose input a policy refused)
 4. optionally, when `include_usage` was asked for, a chunk with `choices: []`
    and `usage`
 5. `[DONE]`
@@ -299,6 +336,7 @@ endpoint, not part of the OpenAI surface. Same credentials as the chat.
 | 404 | `invalid_request_error` | `model_not_found` |
 | 409 | `invalid_request_error` | `request_in_progress` |
 | 429 | `rate_limit_error` | `rate_limit_exceeded` |
+| 502 | `server_error` | `provider_error` — a pass-through turn whose provider never answered |
 | 5xx | `server_error` | `internal`, `server_error`, a pipeline error code, or `null` |
 
 ## Rate limiting
@@ -308,7 +346,9 @@ window**, counted from the first request: per System API Key, and per user for
 JWTs and User API Keys. Idempotent replays count.
 
 `GET /v1/conversations/updates` has a bucket of its own: **7200 requests per
-window** per key, so polling never eats into the chat's turns.
+window** per key, so polling never eats into the chat's turns. A key whose
+agent is in [pass-through mode](#pass-through-mode) has its own too: **3000
+requests per window**.
 
 Responses that passed authentication carry `X-RateLimit-Remaining` and
 `X-RateLimit-Reset` (an ISO-8601 timestamp). A `429` also carries `Retry-After`

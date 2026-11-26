@@ -153,6 +153,27 @@ Algunos clientes de OpenAI mandan `tool_choice: "auto"` o
 `response_format: {"type": "text"}` por defecto; cuentan como definidos y se
 rechazan, así que quítalos.
 
+**Modo pass-through.** Un agente que tu organización pone en `engine_mode:
+"monitor"` se salta las reglas: Magnus reenvía tus mensajes —system prompt e
+historial incluidos— al proveedor que tu organización permite, corre sus
+políticas de entrada, registra la llamada y responde con la misma forma. Usa
+`chat()` y manda el historial tú; `temperature` y `max_tokens` se respetan
+(acotados). La respuesta lo dice en `reply["magnus"]["engine_mode"]`, y `reply["magnus"]["policy"]` cuenta qué hicieron las
+políticas; una entrada rechazada vuelve con `finish_reason` `"content_filter"`
+y sin texto. Es la forma de poner a Magnus entre una aplicación y el modelo
+antes de que exista una sola regla —viene en todos los planes, también en el
+Free— y de encender las reglas después, agente por agente. El detalle del cable
+está en [CONTRACT.es.md](CONTRACT.es.md#modo-pass-through).
+
+```python
+reply = client.chat(agent, [
+    {"role": "system", "content": "Eres el asistente interno de Acme."},
+    {"role": "user", "content": "¿Cuál es la política de vacaciones?"},
+], user="juan@acme.com", extra_body={"temperature": 0.2})
+if reply["choices"][0]["finish_reason"] == "content_filter":
+    print(reply["magnus"]["policy"]["hits"])
+```
+
 **Algunos límites responden 200.** Cuando un usuario final, la organización o
 su plan se quedan sin turnos, el turno devuelve HTTP 200 con una frase en lugar
 de una respuesta, `usage_source: "estimated"` y sin trace id; no un 429. La
@@ -310,7 +331,7 @@ agente, así que crea la key para un agente de prueba.
 | `MagnusClient(base_url, api_key, *, user, timeout, max_retries, auth_scheme, session)` | |
 | `health()` | prueba de alcance sin autenticación |
 | `list_agents()` / `get_agent(id)` | agentes; un id desconocido es `None` |
-| `chat(agent, messages, *, session_id, idempotency_key, user, extra_body)` | un turno completo |
+| `chat(agent, messages, *, session_id, idempotency_key, user, extra_body)` | un turno completo; para un agente en pass-through, todo el historial que guardas tú |
 | `stream_chat(agent, messages, *, session_id, user, include_usage)` | un turno en streaming |
 | `send_message(agent, content, ...)` | entra texto, sale texto |
 | `conversation(agent, *, user, session_id)` | un hilo para un usuario final: `.send()`, `.stream()`, `.reset()`; después de cada turno `.last_trace_id`, `.last_usage_source` y `.handoff`; las respuestas del equipo con `.updates()` y `.follow(interval=5)` |
